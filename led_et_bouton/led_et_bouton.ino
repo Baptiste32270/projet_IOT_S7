@@ -1,135 +1,181 @@
+#include <Arduino.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
-#include <Wire.h>
 
-// Identifiants WiFi
+// =====================================
+// 1. BROCHES DES LEDS ET BOUTONS
+// =====================================
+// Recommandé avec le Moniteur Série actif : IO4 (DO) et IO16 (DI)
+// (Si vous gardez IO3 et IO1, la LED rouge sur IO1 restera allumée par le port TX)
+const int LED_VERTE_PIN = 4;   // Broche DO (IO4) - ou 3 (D0/RXD) sans Serial
+const int LED_ROUGE_PIN = 16;  // Broche DI (IO16) - ou 1 (D1/TXD) sans Serial
+const int BTN_TEST_PIN  = 13;  // Broche D7 (IO13) - Maintien pour tester les 2 LEDs
+const int BTN_START_PIN = 5;   // Broche D8 (IO5)  - Bascule Début / Fin de séance
+
+// =====================================
+// 2. CONFIGURATION WIFI & MQTT
+// =====================================
 const char *ssid = "iot";
 const char *password = "iotisis;";
-
-// Adresse IP du Broker MQTT
 const char *mqtt_server = "172.18.32.46";
+
+const char *TOPIC_LED_CMD     = "esp32/rehab/led";     // Node-RED -> ESP32 ("BON", "MAUVAIS", "OFF")
+const char *TOPIC_SESSION_PUB = "esp32/rehab/session"; // ESP32 -> Node-RED ("ON" ou "OFF")
 
 WiFiClient espClient;
 PubSubClient client(espClient);
-long lastMsg = 0;
 
-const int ledPin = 25;     // LED avec sur GPIO 25
-const int buttonPin = 26;  // Bouton poussoir sur GPIO 26
+// =====================================
+// 3. VARIABLES D'ÉTAT
+// =====================================
+bool sessionActive = false;    // Arrêté par défaut au démarrage
+int ledOrderFromNodeRed = 0;   // 0 = éteint, 1 = vert (bon), 2 = rouge (pas bon)
 
-void setup_wifi();
-void callback(char *topic, byte *message, unsigned int length);
+// Anti-rebond pour le bouton Début / Fin de séance
+int lastStartBtnState = HIGH;
+int stableStartBtnState = HIGH;
+unsigned long lastDebounceTime = 0;
+const unsigned long DEBOUNCE_DELAY = 50;
 
-void setup()
-{
-  Serial.begin(115200);
-  setup_wifi();
-  client.setServer(mqtt_server, 1883);
-  client.setCallback(callback);
+unsigned long lastMqttReconnect = 0;
 
-  pinMode(ledPin, OUTPUT);
-  pinMode(buttonPin, INPUT_PULLUP);
-}
-
-void setup_wifi()
-{
+// =====================================
+// CONNEXION WIFI & MQTT
+// =====================================
+void setup_wifi() {
   delay(10);
-  Serial.println();
-  Serial.print("Connecting to ");
+  Serial.print("Connexion au WiFi ");
   Serial.println(ssid);
 
   WiFi.begin(ssid, password);
-
-  while (WiFi.status() != WL_CONNECTED)
-  {
+  while (WiFi.status() != WL_CONNECTED) {
     delay(500);
     Serial.print(".");
   }
 
-  Serial.println("");
-  Serial.println("WiFi connected");
-  Serial.println("IP address: ");
+  Serial.print("\nWiFi connecté - IP : ");
   Serial.println(WiFi.localIP());
 }
 
-void callback(char *topic, byte *message, unsigned int length)
-{
-  Serial.print("Message arrived on topic: ");
-  Serial.print(topic);
-  Serial.print(". Message: ");
-  String messageTemp;
-
-  for (int i = 0; i < length; i++)
-  {
-    Serial.print((char)message[i]);
-    messageTemp += (char)message[i];
+void callback(char *topic, byte *message, unsigned int length) {
+  String msg;
+  for (unsigned int i = 0; i < length; i++) {
+    msg += (char)message[i];
   }
-  Serial.println();
+  msg.trim();
+  msg.toUpperCase();
 
-  // Allume ou éteint la LED selon le message reçu sur esp32/output
-  if (String(topic) == "esp32/output")
-  {
-    Serial.print("Changing output to ");
-    if (messageTemp == "on")
-    {
-      Serial.println("LED on");
-      digitalWrite(ledPin, HIGH);
-    }
-    else if (messageTemp == "off")
-    {
-      Serial.println("LED off");
-      digitalWrite(ledPin, LOW);
+  if (String(topic) == TOPIC_LED_CMD) {
+    if (msg == "BON" || msg == "VERT" || msg == "GOOD" || msg == "1") {
+      ledOrderFromNodeRed = 1;
+    } else if (msg == "MAUVAIS" || msg == "ROUGE" || msg == "BAD" || msg == "2") {
+      ledOrderFromNodeRed = 2;
+    } else {
+      ledOrderFromNodeRed = 0;
     }
   }
 }
 
-void reconnect()
-{
-  while (!client.connected())
-  {
-    Serial.print("Attempting MQTT connection...");
-    // Identifiant client unique pour la carte combinée
-    if (client.connect("ESP32Client_Led_Btn"))
-    {
-      Serial.println("connected");
-      client.subscribe("esp32/output");
-    }
-    else
-    {
-      Serial.print("failed, rc=");
-      Serial.print(client.state());
-      Serial.println(" try again in 5 seconds");
-      delay(5000);
-    }
+void reconnectMQTT() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (client.connect("ESP32Client_Rehab_UI")) {
+    Serial.println("MQTT connecté au broker.");
+    client.subscribe(TOPIC_LED_CMD);
+    client.publish(TOPIC_SESSION_PUB, sessionActive ? "ON" : "OFF");
   }
 }
 
-void loop()
-{
-  if (!client.connected())
-  {
-    reconnect();
-  }
-  client.loop();
+// =====================================
+// INITIALISATION
+// =====================================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
 
-  long now = millis();
-  if (now - lastMsg > 1000)
-  {
-    lastMsg = now;
+  pinMode(LED_VERTE_PIN, OUTPUT);
+  pinMode(LED_ROUGE_PIN, OUTPUT);
+  digitalWrite(LED_VERTE_PIN, LOW);
+  digitalWrite(LED_ROUGE_PIN, LOW);
 
-    int buttonState = digitalRead(buttonPin);
-    if (buttonState == LOW)
-    {
-      Serial.print("Publish message: ");
-      String msg = "down";
-      Serial.println(msg);
-      client.publish("esp32/button1", msg.c_str());
+  pinMode(BTN_TEST_PIN, INPUT_PULLUP);
+  pinMode(BTN_START_PIN, INPUT_PULLUP);
+
+  setup_wifi();
+  client.setServer(mqtt_server, 1883);
+  client.setCallback(callback);
+
+  Serial.println("==========================================");
+  Serial.println("Système prêt (en attente de début de séance)");
+  Serial.println("Appuyez sur le bouton D8 pour démarrer.");
+  Serial.println("==========================================");
+}
+
+// =====================================
+// BOUCLE PRINCIPALE
+// =====================================
+void loop() {
+  unsigned long now = millis();
+
+  // Maintien non-bloquant de la connexion MQTT
+  if (!client.connected()) {
+    if (now - lastMqttReconnect >= 5000) {
+      lastMqttReconnect = now;
+      reconnectMQTT();
     }
-    else
-    {
-      Serial.print("Publish message: ");
-      String msg = "up";
-      Serial.println(msg);
-      client.publish("esp32/button1", msg.c_str());
+  } else {
+    client.loop();
+  }
+
+  // 1. Gestion du Bouton 2 : Début / Fin de séance (Bascule)
+  int readingStartBtn = digitalRead(BTN_START_PIN);
+  if (readingStartBtn != lastStartBtnState) {
+    lastDebounceTime = now;
+  }
+
+  if ((now - lastDebounceTime) > DEBOUNCE_DELAY) {
+    if (readingStartBtn != stableStartBtnState) {
+      stableStartBtnState = readingStartBtn;
+
+      // Détection de l'appui (passage à LOW)
+      if (stableStartBtnState == LOW) {
+        sessionActive = !sessionActive;
+
+        if (sessionActive) {
+          Serial.println(">>> DEBUT DE SEANCE DE REEDUCATION <<<");
+        } else {
+          ledOrderFromNodeRed = 0; // Réinitialise la consigne à l'arrêt
+          Serial.println(">>> FIN DE SEANCE DE REEDUCATION <<<");
+        }
+
+        if (client.connected()) {
+          client.publish(TOPIC_SESSION_PUB, sessionActive ? "ON" : "OFF");
+        }
+      }
+    }
+  }
+  lastStartBtnState = readingStartBtn;
+
+  // 2. Gestion du Bouton 1 : Test des 2 LEDs (Maintien appuyé)
+  bool testPressed = (digitalRead(BTN_TEST_PIN) == LOW);
+
+  // 3. Pilotage final des 2 LEDs selon la priorité
+  if (testPressed) {
+    digitalWrite(LED_VERTE_PIN, HIGH);
+    digitalWrite(LED_ROUGE_PIN, HIGH);
+  } else if (!sessionActive) {
+    digitalWrite(LED_VERTE_PIN, LOW);
+    digitalWrite(LED_ROUGE_PIN, LOW);
+  } else {
+    if (ledOrderFromNodeRed == 1) {
+      digitalWrite(LED_VERTE_PIN, HIGH);
+      digitalWrite(LED_ROUGE_PIN, LOW);
+    } else if (ledOrderFromNodeRed == 2) {
+      digitalWrite(LED_VERTE_PIN, LOW);
+      digitalWrite(LED_ROUGE_PIN, HIGH);
+    } else {
+      digitalWrite(LED_VERTE_PIN, LOW);
+      digitalWrite(LED_ROUGE_PIN, LOW);
     }
   }
 }
