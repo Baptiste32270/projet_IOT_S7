@@ -12,7 +12,7 @@
 // 0 = Normal (capteurs + MQTT + MAX30102 + Diag I2C, sans IA)
 // 1 = Collecte Data Forwarder (CSV pur 50 Hz : ax,ay,az,emg_raw)
 // 2 = Inférence Edge Impulse temps réel + MQTT JSON + MAX30102 + Diag I2C
-#define MODE_EDGE_IMPULSE 1
+#define MODE_EDGE_IMPULSE 2
 
 // Paramètres d'alarme TinyML (à adapter à tes vrais noms de classes Edge Impulse)
 #define CRITICAL_CLASS_LABEL "mauvais_poignet"
@@ -20,7 +20,7 @@
 
 #if MODE_EDGE_IMPULSE == 2
   // Remplace par le nom exact du fichier .h présent dans ta bibliothèque .zip Edge Impulse
-  #include <Rehab_Coude_inferencing.h>
+  #include <Reeducation_EMG_inferencing.h>
 
   #if EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME != 4
     #error "Le modèle Edge Impulse doit avoir exactement 4 axes : accX, accY, accZ, emg"
